@@ -115,7 +115,6 @@ def get_secret(name):
         return ""
 
 API_KEYS = {
-    "ROBOFLOW_API": get_secret("ROBOFLOW_API"),   # (선택) 외부 Roboflow 보조 모델용
     "GROQ_API_KEY": get_secret("GROQ_API_KEY"),   # AI 소견 (Groq Llama-3.1)
     "KMA_API_KEY": get_secret("KMA_API_KEY"),     # 기상청 (공공데이터포털 일반 인증키)
 }
@@ -227,28 +226,17 @@ def run_segmentation(img_png_bytes, conf):
     img = cv2.imdecode(np.frombuffer(img_png_bytes, np.uint8), cv2.IMREAD_COLOR)
     return cvz.segment(get_model(), img, conf=conf)
 
-# (선택) 외부 Roboflow 공개 모델 - 사각형 영역을 결함으로 추가
-def fetch_roboflow_mask(img_bytes, workflow_id, classes_param, w, h):
-    mask = np.zeros((h, w), dtype=np.uint8)
-    if not API_KEYS["ROBOFLOW_API"]: return mask
-    url = f"https://serverless.roboflow.com/workflows/-ovfhd/{workflow_id}/outputs?api_key={API_KEYS['ROBOFLOW_API']}"
-    files = {"image": ("image.jpg", img_bytes, "image/jpeg")}
-    payload = {"parameters": f'{{"classes": "{classes_param}"}}'}
+@st.cache_resource(show_spinner=False)
+def model_info():
+    """사이드바 표시용: 모델 파일 수정일 · 클래스 목록 (재학습 후 교체가 잘 됐는지 확인)"""
+    if not os.path.exists(MODEL_PATH):
+        return None
+    mtime = datetime.datetime.fromtimestamp(os.path.getmtime(MODEL_PATH), KST).strftime("%Y-%m-%d %H:%M")
     try:
-        res = requests.post(url, files=files, data=payload, timeout=15).json()
-        outputs = res.get("outputs", [{}])[0]
-        preds = []
-        for k, v in outputs.items():
-            if isinstance(v, dict) and "predictions" in v: preds = v["predictions"]; break
-            if k == "predictions" and isinstance(v, list): preds = v; break
-        for p in preds:
-            px, py = int(p.get("x", 0)), int(p.get("y", 0))
-            pw, ph = int(p.get("width", 0)), int(p.get("height", 0))
-            if pw > 0 and ph > 0:
-                cv2.rectangle(mask, (max(0, px - pw // 2), max(0, py - ph // 2)), (min(w, px + pw // 2), min(h, py + ph // 2)), 255, -1)
+        names = [str(v).lower() for v in get_model().names.values()]
     except Exception:
-        pass
-    return mask
+        names = []
+    return mtime, names
 
 # =========================================================================
 # 🧾 AI 소견 (Groq Llama-3.1, Streamlit Secrets 의 GROQ_API_KEY 필요)
@@ -272,12 +260,12 @@ def call_groq(prompt):
 def page1_prompt(d):
     return f"""다음은 슈미트해머(반발경도) 시험 전 AI 표면 분석 결과입니다. 이 데이터만 근거로 4문장 내외의 소견을 작성하세요.
 - 일시/장소: {d['date']} {d['time']}, {d['location']}
-- 기온 {d['temp']}℃, 상대습도 {d['hum']}% ({'기상청 실측' if d['weather_real'] else '임의값: 기상청 미연동'})
+- 기온/습도: {d['weather_txt']}
 - AI가 찾은 콘크리트 면적: {d['concrete_cm2']:.0f} cm² (스케일: {d['scale_src']})
 - 콘크리트 면 중 결함(균열·기공) 비율: {d['defect_ratio']:.2f}%
 - 타격 가능(초록) 면적: {d['usable_cm2']:.0f} cm²
 - 요청 타격점 {d['n_req']}개 중 확보 {d['n_got']}개 (타격점 간 {d['spacing']}mm 이상, 외곽에서 {d['edge']}mm 이상 이격)
-작성 지침: 1) 시험 환경 적합성(0℃ 이하 또는 습도 95% 이상이면 부적합) 2) 결함 비율로 본 표면 상태 3) 타격점 확보 여부와 주의사항. 기상값이 임의값이면 그 사실을 밝히세요."""
+작성 지침: 1) 결함 비율로 본 표면 상태 2) 타격점 확보 여부와 주의사항. 기온·습도가 '미입력'이면 언급하지 마세요."""
 
 # =========================================================================
 # ⚙ 사이드바
@@ -287,7 +275,10 @@ main_menu = st.sidebar.radio("작업 선택", ["1. 슈미트해머 측정 신뢰
 st.sidebar.markdown("---")
 st.sidebar.caption("연동 상태")
 st.sidebar.write(("✅" if os.path.exists(MODEL_PATH) else "❌") + " 자체 학습 AI 모델 (YOLOv8-seg)")
-st.sidebar.write(("✅" if API_KEYS["KMA_API_KEY"] else "⚠") + " 기상청 API" + ("" if API_KEYS["KMA_API_KEY"] else " (미연동 · 랜덤값)"))
+_mi = model_info() if os.path.exists(MODEL_PATH) else None
+if _mi:
+    st.sidebar.caption(f"모델 파일 수정일: {_mi[0]}  \n클래스: {', '.join(_mi[1]) if _mi[1] else '확인 불가'}")
+st.sidebar.write(("✅" if API_KEYS["KMA_API_KEY"] else "⚠") + " 기상청 API (2페이지)" + ("" if API_KEYS["KMA_API_KEY"] else " (미연동 · 랜덤값)"))
 st.sidebar.write(("✅" if API_KEYS["GROQ_API_KEY"] else "⚠") + " AI 소견 (Groq)")
 
 # =========================================================================
@@ -297,24 +288,26 @@ if "1." in main_menu:
     st.title(" 스마트 슈미트해머 1단계: AI 표면 검사보고서")
 
     st.subheader(" 현장 기본 정보 입력")
-    c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1.4, 1])
+    c1, c2, c4, c5 = st.columns([1, 1, 1.6, 1])
     with c1:
         m_date = st.date_input("측정 실시 날짜", datetime.datetime.now(KST).date())
     with c2:
         opts = make_time_options_korean()
         selected_time = st.selectbox("측정 시간", opts, index=opts.index("14시 00분"))
         m_hour, m_min = parse_korean_time(selected_time)
-    with c3:
-        m_city = st.selectbox("지역 (기상청)", list(KMA_SITES.keys()), index=0)
     with c4:
         m_loc = st.text_input("측정 위치 (현장명)", value="충남대학교 실험동 벽체")
     with c5:
         n_strikes = st.number_input("추천 타격 횟수", min_value=1, max_value=50, value=20, step=1)
 
-    auto_temp, auto_hum, weather_real, weather_note = get_weather(m_date, m_hour, m_min, m_city)
-    show_weather(auto_temp, auto_hum, weather_real, weather_note)
-    is_weather_valid, weather_msg = evaluate_ks_weather(auto_temp, auto_hum)
-    (st.success if is_weather_valid else st.error)(weather_msg)
+    # 기온·습도: 기상청 API 대신 사용자가 직접 입력 (체크한 경우에만)
+    use_env = st.checkbox("측정 당시 기온·습도 직접 입력", value=False)
+    m_temp, m_hum = None, None
+    if use_env:
+        e1, e2 = st.columns(2)
+        m_temp = e1.number_input("기온 (℃)", value=20.0, step=0.5, format="%.1f")
+        m_hum = e2.number_input("상대습도 (%)", min_value=0.0, max_value=100.0, value=60.0, step=1.0, format="%.0f")
+    weather_txt = f"{m_temp:.1f} ℃ / {m_hum:.0f} % (사용자 입력)" if use_env else "미입력"
 
     with st.expander("⚙ 분석 설정 (캘리브레이션 · 타격 규칙)", expanded=False):
         s1, s2, s3 = st.columns(3)
@@ -331,11 +324,6 @@ if "1." in main_menu:
             defect_buf = st.number_input("결함 주변 여유 (mm)", value=5.0, step=1.0)
             conf = st.slider("AI 인식 신뢰도 기준 (conf)", 0.10, 0.80, 0.25, 0.05)
         show_r = st.checkbox("타격점별 여유 원(가장 큰 빈 원) 표시", value=False)
-        st.markdown("**(선택) 외부 Roboflow 공개 결함 모델 추가** — Secrets 에 ROBOFLOW_API 필요, 결과는 사각형으로 결함 처리")
-        e1, e2, e3 = st.columns(3)
-        use_model1 = e1.checkbox("균열/철근노출 (workflow 9)", value=False)
-        use_model2 = e2.checkbox("요철/불균질면 (workflow 10)", value=False)
-        use_model3 = e3.checkbox("범용 결함 (workflow 11)", value=False)
 
     uploaded_file = st.file_uploader(" 벽면 촬영 사진 업로드", type=["jpg", "jpeg", "png"])
 
@@ -356,13 +344,6 @@ if "1." in main_menu:
         with st.spinner("자체 학습 AI가 콘크리트·자·손·균열·기공을 분할하는 중..."):
             masks, scores = run_segmentation(png_bytes, conf)
             masks = {k: v.copy() for k, v in masks.items()}
-            if use_model1 or use_model2 or use_model3:
-                jpg = cv2.imencode(".jpg", img_bgr)[1].tobytes()
-                extra = np.zeros((h, w), np.uint8)
-                if use_model1: extra |= fetch_roboflow_mask(jpg, "general-segmentation-api-9", "crack", w, h)
-                if use_model2: extra |= fetch_roboflow_mask(jpg, "general-segmentation-api-10", "defect", w, h)
-                if use_model3: extra |= fetch_roboflow_mask(jpg, "general-segmentation-api-11", "defects", w, h)
-                masks["crack"] = cv2.bitwise_or(masks.get("crack", np.zeros((h, w), np.uint8)), extra)
 
         manual_scale = None
         if scale_mode.startswith("수동"):
@@ -414,8 +395,7 @@ if "1." in main_menu:
             st.caption("방법: 타격 가능 영역에서 원을 1px씩 키워 가장 크게 들어가는 원의 중심 = 타격점 1 → 그 주위 "
                        f"{spacing_mm:.0f}mm 를 제외하고 다시 계산 → 타격점 2 … (거리변환 기반)")
 
-        page1_data = {"date": str(m_date), "time": selected_time, "location": f"{m_city} {m_loc}",
-                      "temp": auto_temp, "hum": auto_hum, "weather_real": weather_real,
+        page1_data = {"date": str(m_date), "time": selected_time, "location": m_loc, "weather_txt": weather_txt,
                       "concrete_cm2": R["concrete_area_cm2"], "usable_cm2": R["usable_area_cm2"],
                       "defect_ratio": R["defect_ratio"], "scale_src": R["scale_src"],
                       "n_req": int(n_strikes), "n_got": len(R["points"]), "spacing": spacing_mm, "edge": edge_mm}
@@ -436,15 +416,14 @@ if "1." in main_menu:
             S = make_pdf_styles()
             story = [Paragraph("[제 1페이지] AI 표면 품질 검사 및 타격점 추천 보고서", S['K_Title'])]
             status = ("1. 표면 분할: 자체 학습 YOLOv8n-seg (concrete/crack/void/ruler/hand)<br/>"
-                      f"2. 기상 데이터: {'기상청 API 실측' if weather_real else '미연동 (임의값)'}<br/>"
+                      f"2. 기온·습도: {'사용자 직접 입력' if use_env else '미입력'}<br/>"
                       f"3. AI 소견: {'Groq Llama-3.1' if ai_summary_txt else '미생성'}")
             info = [
                 [Paragraph("항목", S['K_Head']), Paragraph("내용", S['K_Head'])],
                 [Paragraph("측정 일시", S['K_Norm']), Paragraph(f"{m_date} {selected_time}", S['K_Norm'])],
-                [Paragraph("측정 위치", S['K_Norm']), Paragraph(f"{m_city} / {m_loc}", S['K_Norm'])],
+                [Paragraph("측정 위치", S['K_Norm']), Paragraph(m_loc, S['K_Norm'])],
                 [Paragraph("분석 구성", S['K_Norm']), Paragraph(status, S['K_Norm'])],
-                [Paragraph("기온 / 습도", S['K_Norm']), Paragraph(f"{auto_temp} ℃ / {auto_hum} %<br/>{weather_note}", S['K_Norm'])],
-                [Paragraph("환경 적합성", S['K_Norm']), Paragraph(weather_msg, S['K_Norm'])],
+                [Paragraph("기온 / 습도", S['K_Norm']), Paragraph(weather_txt, S['K_Norm'])],
                 [Paragraph("스케일", S['K_Norm']), Paragraph(f"{R['mm_per_px']:.3f} mm/px ({R['scale_src']})", S['K_Norm'])],
                 [Paragraph("콘크리트 / 타격가능 면적", S['K_Norm']), Paragraph(f"{R['concrete_area_cm2']:.0f} cm² / {R['usable_area_cm2']:.0f} cm² (결함 비율 {R['defect_ratio']:.2f}%)", S['K_Norm'])],
                 [Paragraph("타격점", S['K_Norm']), Paragraph(f"요청 {int(n_strikes)}개 / 확보 {len(R['points'])}개 (간격 {spacing_mm:.0f}mm, 외곽 이격 {edge_mm:.0f}mm 이상)", S['K_Norm'])],

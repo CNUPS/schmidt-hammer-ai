@@ -31,6 +31,21 @@ COLORS = {
 # ---------------------------------------------------------------
 # 1) 분할
 # ---------------------------------------------------------------
+# 재학습 때 클래스 이름을 조금 다르게 적어도 같은 클래스로 인식 (Roboflow 클래스명은 영어 소문자 권장)
+CLASS_ALIASES = {
+    "cracks": "crack", "균열": "crack", "크랙": "crack",
+    "voids": "void", "hole": "void", "holes": "void", "pore": "void", "pores": "void", "공극": "void", "기공": "void",
+    "rulers": "ruler", "scale": "ruler", "tape": "ruler", "자": "ruler",
+    "hands": "hand", "손": "hand",
+    "wall": "concrete", "smooth": "concrete", "concrete_surface": "concrete", "콘크리트": "concrete",
+}
+
+
+def canon(name):
+    n = str(name).strip().lower().replace(" ", "_").replace("-", "_")
+    return CLASS_ALIASES.get(n, n)
+
+
 def load_model(path):
     """YOLOv8-seg 가중치(best.pt) 불러오기"""
     from ultralytics import YOLO
@@ -44,7 +59,7 @@ def segment(model, img_bgr, conf=0.25, imgsz=640):
     """
     h, w = img_bgr.shape[:2]
     res = model.predict(img_bgr, imgsz=imgsz, conf=conf, retina_masks=True, verbose=False)[0]
-    names = {int(k): str(v).lower() for k, v in res.names.items()}
+    names = {int(k): canon(v) for k, v in res.names.items()}
     masks = {n: np.zeros((h, w), np.uint8) for n in names.values()}
     scores = {n: [] for n in names.values()}
     if res.masks is None:
